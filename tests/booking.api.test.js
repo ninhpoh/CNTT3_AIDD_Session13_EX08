@@ -585,4 +585,194 @@ describe('Booking API', () => {
       assert.equal(after.endTime, target.endTime);
     }
   });
+
+  it('detects overlap between a single booking and a recurring booking in both orders and preserves existing bookings', async () => {
+    // Order 1: single booking first (2032-03-29), then recurring booking starting 2032-03-22 (3 weeks)
+    const singleFirst = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 1,
+        owner: 'Minh',
+        title: 'Lịch lẻ trước',
+        date: '2032-03-29',
+        startTime: '09:00',
+        endTime: '10:00',
+      }),
+    });
+    assert.equal(singleFirst.status, 201);
+
+    const recurringSecond = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 1,
+        owner: 'Hà',
+        title: 'Lịch lặp sau',
+        date: '2032-03-22',
+        startTime: '09:00',
+        endTime: '10:00',
+        repeatWeekly: true,
+        weeks: 3,
+      }),
+    });
+    assert.equal(recurringSecond.status, 409);
+    assert.equal(recurringSecond.body.partialConflict, true);
+    assert.deepEqual(recurringSecond.body.conflictDates, ['2032-03-29']);
+    assert.deepEqual(recurringSecond.body.availableDates, ['2032-03-22', '2032-04-05']);
+
+    // Existing single booking must not be deleted or modified
+    const minhBookings = (await api('/api/bookings?owner=Minh')).body.filter(
+      (b) => b.roomId === 1 && b.date === '2032-03-29',
+    );
+    assert.equal(minhBookings.length, 1);
+    assert.equal(minhBookings[0].status, 'booked');
+    assert.equal(minhBookings[0].title, 'Lịch lẻ trước');
+
+    // Confirming skipConflicts books only the non-conflicting weeks and keeps the old booking intact
+    const skipConfirm = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 1,
+        owner: 'Hà',
+        title: 'Lịch lặp sau',
+        date: '2032-03-22',
+        startTime: '09:00',
+        endTime: '10:00',
+        repeatWeekly: true,
+        weeks: 3,
+        skipConflicts: true,
+      }),
+    });
+    assert.equal(skipConfirm.status, 201);
+    assert.equal(skipConfirm.body.createdCount, 2);
+    assert.deepEqual(skipConfirm.body.dates, ['2032-03-22', '2032-04-05']);
+
+    const room1On29 = (await api('/api/bookings')).body.filter(
+      (b) => b.roomId === 1 && b.date === '2032-03-29' && b.status === 'booked',
+    );
+    assert.equal(room1On29.length, 1);
+    assert.equal(room1On29[0].owner, 'Minh');
+
+    // Order 2: recurring booking first (room 2), then overlapping single booking on week 2
+    const recurringFirst = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 2,
+        owner: 'Hà',
+        title: 'Lịch lặp trước',
+        date: '2032-04-05',
+        startTime: '09:00',
+        endTime: '10:00',
+        repeatWeekly: true,
+        weeks: 3,
+      }),
+    });
+    assert.equal(recurringFirst.status, 201);
+
+    const singleSecond = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 2,
+        owner: 'Minh',
+        title: 'Lịch lẻ sau',
+        date: '2032-04-12',
+        startTime: '09:30',
+        endTime: '10:30',
+      }),
+    });
+    assert.equal(singleSecond.status, 409);
+    assert.equal(singleSecond.body.error, 'Phòng đã có người đặt trong giờ này');
+  });
+
+  it('detects overlap between two recurring series on intersecting weeks and allows booking remaining weeks after confirmation', async () => {
+    const firstSeries = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 3,
+        owner: 'Nam',
+        title: 'Chuỗi 1',
+        date: '2032-05-03',
+        startTime: '14:00',
+        endTime: '15:00',
+        repeatWeekly: true,
+        weeks: 3,
+      }),
+    });
+    assert.equal(firstSeries.status, 201);
+
+    // Second series starts one week later and overlaps on 2032-05-10 and 2032-05-17
+    const secondSeriesAttempt = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 3,
+        owner: 'Hà',
+        title: 'Chuỗi 2',
+        date: '2032-05-10',
+        startTime: '14:30',
+        endTime: '15:30',
+        repeatWeekly: true,
+        weeks: 3,
+      }),
+    });
+    assert.equal(secondSeriesAttempt.status, 409);
+    assert.equal(secondSeriesAttempt.body.partialConflict, true);
+    assert.deepEqual(secondSeriesAttempt.body.conflictDates, ['2032-05-10', '2032-05-17']);
+    assert.deepEqual(secondSeriesAttempt.body.availableDates, ['2032-05-24']);
+
+    // Confirming skipConflicts books only 2032-05-24 and keeps all 3 bookings of firstSeries
+    const secondSeriesConfirm = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 3,
+        owner: 'Hà',
+        title: 'Chuỗi 2',
+        date: '2032-05-10',
+        startTime: '14:30',
+        endTime: '15:30',
+        repeatWeekly: true,
+        weeks: 3,
+        skipConflicts: true,
+      }),
+    });
+    assert.equal(secondSeriesConfirm.status, 201);
+    assert.equal(secondSeriesConfirm.body.createdCount, 1);
+    assert.deepEqual(secondSeriesConfirm.body.dates, ['2032-05-24']);
+
+    const firstSeriesRows = (await api('/api/bookings?owner=Nam')).body.filter(
+      (b) => b.seriesId === firstSeries.body.seriesId && b.status === 'booked',
+    );
+    assert.equal(firstSeriesRows.length, 3);
+  });
+
+  it('rejects recurring booking with 409 when all weeks conflict', async () => {
+    const setup = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 1,
+        owner: 'Nam',
+        title: 'Chặn toàn bộ tuần',
+        date: '2032-06-07',
+        startTime: '16:00',
+        endTime: '17:00',
+        repeatWeekly: true,
+        weeks: 2,
+      }),
+    });
+    assert.equal(setup.status, 201);
+
+    const fullConflict = await api('/api/bookings', {
+      method: 'POST',
+      body: JSON.stringify({
+        roomId: 1,
+        owner: 'Hà',
+        title: 'Trùng hết',
+        date: '2032-06-07',
+        startTime: '16:00',
+        endTime: '17:00',
+        repeatWeekly: true,
+        weeks: 2,
+      }),
+    });
+    assert.equal(fullConflict.status, 409);
+    assert.equal(fullConflict.body.error, 'Tất cả các tuần được chọn đều đã có lịch đặt');
+  });
 });
